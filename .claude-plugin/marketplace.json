@@ -1,0 +1,6 @@
+{
+  "name": "turn-changes",
+  "description": "turn-changes: see which files each Claude Code turn changed, under the message that started it.",
+  "owner": { "name": "Praveen Malagudi" },
+  "plugins": [{ "name": "turn-changes", "source": "./" }]
+}
