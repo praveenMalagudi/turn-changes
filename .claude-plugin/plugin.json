@@ -1,7 +1,7 @@
 {
   "name": "turn-changes",
-  "version": "0.1.0",
-  "description": "Shows under each message which files that turn created, modified or deleted (Bash changes included), with a diff view.",
+  "version": "0.2.0",
+  "description": "Shows under each message which files that turn created, modified or deleted (Bash changes included), with a diff view, and a sidebar listing every message of the session with its changes.",
   "author": { "name": "Praveen Malagudi" },
   "license": "MIT",
   "repository": "https://github.com/praveenMalagudi/turn-changes",

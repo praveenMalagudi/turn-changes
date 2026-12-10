@@ -14,7 +14,9 @@ import {
   MAX_TURNS_KEPT,
   type Ready,
   changedFiles,
+  diffPair,
   errorText,
+  exists,
   loadHistory,
   saveHistory,
   setUp,
@@ -32,6 +34,9 @@ const diff = atom({ plugin: 'turn-changes', key: 'diff' } as const, null)
 const setup = atom({ plugin: 'turn-changes', key: 'setup' } as const, null)
 // Hidden until the first turn of the session ends.
 const isBandHidden = atom({ plugin: 'turn-changes', key: 'isBandHidden' } as const, true)
+const currentSession = atom({ plugin: 'turn-changes', key: 'sessionId' } as const, null)
+const paneMode = atom({ plugin: 'turn-changes', key: 'paneMode' } as const, 'session')
+const PANE_TITLE = 'Session changes'
 
 const SIGN: Record<TurnChangesFile['status'], string> = { A: '+', M: '~', D: '-', T: '~' }
 const LABEL: Record<TurnChangesFile['status'], string> = {
@@ -68,6 +73,38 @@ function cleanPrompt(text: string): string {
 }
 
 const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text)
+const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim()
+
+/**
+ * A message as one short line; a turn with no typed prompt says so. Cleaned
+ * again here: 0.1.0 saved prompts with the editor's notes ahead of them.
+ */
+function promptLabel(prompt: string, max: number): string {
+  const text = oneLine(cleanPrompt(prompt))
+  return text === '' ? '(continued without a new message)' : clip(text, max)
+}
+
+/** What a turn changed, in a few words. */
+function turnSummary(turn: TurnChangesTurn): string {
+  if (turn.status === 'running') return 'tracking…'
+  if (turn.status === 'failed') return 'changes not tracked'
+  if (turn.fileCount === 0) return 'no file changes'
+  return `${plural(turn.fileCount, 'file')} ${totals(turn)}`
+}
+
+function summaryColor(turn: TurnChangesTurn): 'error' | 'success' | undefined {
+  if (turn.status === 'failed') return 'error'
+  return turn.status === 'done' && turn.fileCount > 0 ? 'success' : undefined
+}
+
+/** The turns of one session, oldest first. */
+function sessionTurns(list: readonly TurnChangesTurn[], sessionId: string | null): TurnChangesTurn[] {
+  return sessionId === null ? [] : list.filter(t => t.sessionId === sessionId)
+}
+
+function changedPathCount(list: readonly TurnChangesTurn[]): number {
+  return new Set(list.flatMap(t => t.files.map(f => f.path))).size
+}
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`
 
 function lineCounts(f: TurnChangesFile): string {
@@ -128,6 +165,9 @@ let ready: Ready | null = null
 let queue: Promise<unknown> = Promise.resolve()
 let pending: Pending | null = null
 let live: Pending | null = null
+let sessionKey: string | null = null
+// The running session's transcript file, as the settings hooks' SessionStart names it.
+let transcriptPath: string | null = null
 
 /** git takes one lock on the shadow index: run snapshots one at a time. */
 function inOrder<T>(work: () => Promise<T>): Promise<T> {
@@ -164,8 +204,20 @@ async function showDiff($: $T, turn: TurnChangesTurn): Promise<string | null> {
     value = { turnId: turn.turnId, prompt: turn.prompt, files: [], hidden: 0, error: errorText(err) }
   }
   await update($, diff, () => value)
-  const opened = await $.ui.open({ id: PANE, title: 'Turn changes' })
+  await update($, paneMode, () => 'turn' as const)
+  const opened = await $.ui.open({ id: PANE, title: PANE_TITLE })
   return opened.isPlaced ? null : `This window cannot show the diff pane (${opened.reason}).`
+}
+
+/** Opens the sidebar on every message of this session. */
+async function openSessionPane($: $T): Promise<void> {
+  await update($, paneMode, () => 'session' as const)
+  const opened = await $.ui.open({ id: PANE, title: PANE_TITLE })
+  if (!opened.isPlaced) $.ui.toast(`turn-changes: this window cannot show the sidebar (${opened.reason}).`)
+}
+
+async function backToSession($: $T): Promise<void> {
+  await update($, paneMode, () => 'session' as const)
 }
 
 async function viewDiff($: $T, turnId: string): Promise<void> {
@@ -174,16 +226,131 @@ async function viewDiff($: $T, turnId: string): Promise<void> {
   if (problem) $.ui.toast(`turn-changes: ${problem}`)
 }
 
+/**
+ * The command-line tool of the VS Code-family editor hosting this session
+ * (VS Code, Cursor, ...): its app folder is named in VSCODE_NLS_CONFIG, and
+ * `bin/code` there opens files in that editor (Cursor's `code` is Cursor's).
+ * Null outside such an editor: the terminal, the desktop app.
+ */
+async function editorCli($: $T): Promise<string | null> {
+  if ((await $.env.get('CLAUDE_CODE_ENTRYPOINT')) !== 'claude-vscode') return null
+  const nls = await $.env.get('VSCODE_NLS_CONFIG')
+  if (!nls) return null
+  let messages: unknown
+  try {
+    messages = (JSON.parse(nls) as { defaultMessagesFile?: unknown }).defaultMessagesFile
+  } catch {
+    return null
+  }
+  if (typeof messages !== 'string') return null
+  const appRoot = messages.replace(/\/out\/[^/]+$/, '')
+  if (appRoot === messages) return null
+  // macOS keeps bin/ inside the app folder; Linux packages keep it two levels up.
+  for (const cli of [`${appRoot}/bin/code`, `${appRoot}/../../bin/code`]) {
+    try {
+      await $.fs.stat(cli)
+      return cli
+    } catch {
+      // try the next place
+    }
+  }
+  return null
+}
+
+/**
+ * Shows what a turn did to one file: the editor's own diff view (before the
+ * turn | after it) where the session runs in VS Code or Cursor, else the
+ * turn's diff pane (the terminal, the desktop app, a binary file).
+ */
+async function openChanged($: $T, turnId: string, path: string): Promise<void> {
+  const s = ready
+  const turn = (await read($, turns)).find(t => t.turnId === turnId)
+  if (!s || !turn) {
+    $.ui.toast('turn-changes: that turn is no longer recorded.')
+    return
+  }
+  const file = turn.files.find(f => f.path === path)
+  const cli = await editorCli($)
+  if (cli && file && file.added !== null) {
+    try {
+      const { left, right } = await diffPair($, s, turn, file)
+      const ran = await $.process.run([cli, '-r', '--diff', left, right], { timeoutMs: 15_000 })
+      if (ran.exitCode === 0) return
+      $.ui.toast(`turn-changes: the editor could not show the diff of ${path}: ${errorText(ran.stderr || `exit ${ran.exitCode}`)}`)
+    } catch (err) {
+      $.ui.toast(`turn-changes: could not show the diff of ${path}: ${errorText(err)}`)
+    }
+  }
+  const problem = await showDiff($, turn)
+  if (problem) $.ui.toast(`turn-changes: ${problem}`)
+}
+
 async function hideBand($: $T): Promise<void> {
   await update($, isBandHidden, () => true)
+}
+
+/**
+ * The running session's transcript file: as SessionStart named it, else as
+ * $.session.info() does (Claude Code 2.1.341 has it, 2.1.308 does not).
+ */
+async function transcriptFile($: $T): Promise<string | null> {
+  if (transcriptPath) return transcriptPath
+  try {
+    return (await $.session.info()).transcriptPath || null
+  } catch (err) {
+    // An engine with no $.session.info (2.1.308): SessionStart names the file there.
+    if (err instanceof TypeError) return null
+    throw err
+  }
+}
+
+/**
+ * Which of these prompt row ids the running session's transcript holds.
+ * $.session.messages() carries no row ids in every version, and a transcript
+ * can pass $.fs.read's 4 MiB, so grep looks for the ids alone.
+ */
+async function idsInTranscript($: $T, wanted: readonly string[]): Promise<Set<string>> {
+  const found = new Set<string>()
+  const file = await transcriptFile($)
+  if (!file || !(await exists($, file))) return found
+  const patterns = wanted.flatMap(id => ['-e', `"uuid":"${id}"`])
+  const ran = await $.process.run(['grep', '-o', '-F', ...patterns, '--', file], { timeoutMs: 15_000 })
+  if (ran.exitCode !== 0 && ran.exitCode !== 1) {
+    throw new Error(ran.stderr.trim() || `grep exited with ${ran.exitCode}`)
+  }
+  for (const m of ran.stdout.matchAll(/"uuid":"([^"]+)"/g)) if (m[1]) found.add(m[1])
+  return found
+}
+
+/**
+ * Points the band and the sidebar at a session. Turns saved before records
+ * carried their session (0.1.1 and earlier) are claimed by it when their
+ * prompt row is in its transcript.
+ */
+async function bindSession($: $T, sid: string): Promise<void> {
+  sessionKey = sid
+  await update($, currentSession, () => sid)
+  const untagged = (await read($, turns))
+    .filter(t => t.sessionId == null && t.promptId !== null)
+    .map(t => t.promptId as string)
+  if (untagged.length === 0) return
+  try {
+    const ids = await idsInTranscript($, untagged)
+    if (ids.size === 0) return
+    await update($, turns, list =>
+      list.map(t => (t.sessionId == null && t.promptId !== null && ids.has(t.promptId) ? { ...t, sessionId: sid } : t)),
+    )
+  } catch (err) {
+    $.ui.toast(`turn-changes: could not match earlier turns to this session: ${errorText(err)}`)
+  }
 }
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'changes',
-      description: 'Show the file changes of the last turn that changed files, as a diff',
-      argumentHint: '[n: the nth-last such turn]',
+      description: "Show this session's messages and the files each changed; /changes n opens the nth-last message's diff",
+      argumentHint: '[n]',
     })
     const s = await setUp($, e.cwd)
     await update($, setup, () => s)
@@ -196,7 +363,29 @@ export const register: Register = on => {
         $.ui.toast(`turn-changes: could not read earlier turns: ${errorText(err)}`)
       }
     }
+    try {
+      await bindSession($, await $.session.id())
+    } catch (err) {
+      $.ui.toast(`turn-changes: could not tell which session this is, so the session list is empty: ${errorText(err)}`)
+    }
     return next(e)
+  })
+
+  // The settings hooks' SessionStart fires (with or without any configured)
+  // at startup and where /clear, /resume or a fork swaps the conversation,
+  // which raise no session.start: follow the session it names.
+  on('classic.SessionStart', async ($, e, next) => {
+    const answer = await next(e)
+    if (e.source === 'compact') return answer
+    const swapped = sessionKey !== null && e.session_id !== sessionKey
+    transcriptPath = e.transcript_path || null
+    try {
+      await bindSession($, e.session_id)
+      if (swapped) await update($, paneMode, () => 'session' as const)
+    } catch (err) {
+      $.ui.toast(`turn-changes: could not follow the new session: ${errorText(err)}`)
+    }
+    return answer
   })
 
   // The snapshot before a prompt's turn. Taken here, before `next`, so it is
@@ -232,6 +421,13 @@ export const register: Register = on => {
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId !== undefined || !ready) return next(e)
+    // Catches a session swap no event told this plugin about.
+    try {
+      const sid = await $.session.id()
+      if (sid !== sessionKey) await bindSession($, sid)
+    } catch (err) {
+      $.ui.toast(`turn-changes: could not tell which session this message is in: ${errorText(err)}`)
+    }
     const p = pending ?? (await takeBefore($, ready, cleanPrompt(e.text)))
     pending = null
     p.turnId = e.turnId
@@ -250,6 +446,7 @@ export const register: Register = on => {
       fileCount: 0,
       error: p.error,
       note: p.warning,
+      sessionId: sessionKey,
     }
     await update($, turns, list => [...list.filter(t => t.turnId !== turn.turnId), turn].slice(-MAX_TURNS_KEPT))
     return next(e)
@@ -299,13 +496,17 @@ export const register: Register = on => {
         isTextDisplayOnly: true,
       }
     }
-    const changed = (await read($, turns)).filter(t => t.status === 'done' && t.fileCount > 0)
     const back = Number.parseInt(e.args.trim(), 10)
-    const turn = changed[changed.length - (Number.isFinite(back) && back > 0 ? back : 1)]
-    if (!turn) return { text: 'No recorded turn has changed files yet.', isTextDisplayOnly: true }
+    if (!Number.isFinite(back) || back < 1) {
+      await openSessionPane($)
+      return { text: "Opened this session's changes.", isTextDisplayOnly: true }
+    }
+    const mine = sessionTurns(await read($, turns), await read($, currentSession))
+    const turn = mine[mine.length - back]
+    if (!turn) return { text: `This session has only ${plural(mine.length, 'message')}.`, isTextDisplayOnly: true }
     const problem = await showDiff($, turn)
     return {
-      text: problem ?? `Showing ${plural(turn.fileCount, 'changed file')} from "${clip(turn.prompt, 80)}".`,
+      text: problem ?? `Showing ${plural(turn.fileCount, 'changed file')} from "${promptLabel(turn.prompt, 80)}".`,
       isTextDisplayOnly: true,
     }
   })
@@ -338,10 +539,10 @@ export const register: Register = on => {
             <Button key={`diff:${e.requestId}`} label="View diff" onPress={() => viewDiff($, turnId)} />
           </Box>
           {shown.map(f => (
-            <Text>
+            <Button key={`open:${e.requestId}:${f.path}`} plain onPress={() => openChanged($, turnId, f.path)}>
               <Text color={COLOR[f.status]}>{SIGN[f.status]}</Text> {f.path}
               <Text dimColor>{lineCounts(f)}</Text>
-            </Text>
+            </Button>
           ))}
           {turn.fileCount > shown.length && <Text dimColor>…and {turn.fileCount - shown.length} more</Text>}
         </Box>
@@ -358,7 +559,7 @@ export const register: Register = on => {
     )
   })
 
-  // Above the prompt: the last turn at a glance, or why tracking is off.
+  // Above the prompt: this session's messages and what each changed, or why tracking is off.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
     const { Box, Text, Button } = $.ui.resolve(e)
@@ -371,60 +572,95 @@ export const register: Register = on => {
       )
     }
     if (await read($, isBandHidden)) return next(e)
-    const list = await read($, turns)
-    const last = [...list].reverse().find(t => t.status !== 'running')
-    if (!last) return next(e)
-    const hide = <Button key="hide" label="Hide" onPress={() => hideBand($)} />
-    if (last.status === 'failed') {
-      return (
-        <Box>
-          <Text color="error">Last turn's file changes were not tracked: {last.error ?? 'unknown error'} </Text>
-          {hide}
-        </Box>
-      )
-    }
-    if (last.fileCount === 0) {
-      return (
-        <Box>
-          <Text dimColor>Last turn changed no files </Text>
-          {hide}
-        </Box>
-      )
-    }
-    const lastId = last.turnId
+    const mine = sessionTurns(await read($, turns), await read($, currentSession))
+    if (mine.length === 0) return next(e)
+    const room = Math.max(1, Math.min(4, e.props.maxRows - 1))
+    const recent = mine.slice(-room)
+    const first = mine.length - recent.length
     return (
-      <Box>
-        <Text dimColor>
-          Last turn changed {plural(last.fileCount, 'file')} ({totals(last)}){' '}
-        </Text>
-        <Button key="view" label="View diff" onPress={() => viewDiff($, lastId)} />
-        <Text> </Text>
-        {hide}
+      <Box flexDirection="column">
+        <Box>
+          <Text dimColor>
+            This session: {plural(mine.length, 'message')}, {plural(changedPathCount(mine), 'file')} changed{' '}
+          </Text>
+          <Button key="all" label="All changes" onPress={() => openSessionPane($)} />
+          <Text> </Text>
+          <Button key="hide" label="Hide" onPress={() => hideBand($)} />
+        </Box>
+        {recent.map((t, i) => (
+          <Button key={`band-msg:${t.turnId}`} plain onPress={() => viewDiff($, t.turnId)}>
+            <Text dimColor>#{first + i + 1}</Text> {promptLabel(t.prompt, 50)} <Text color={summaryColor(t)} dimColor={summaryColor(t) === undefined}>{turnSummary(t)}</Text>
+          </Button>
+        ))}
       </Box>
     )
   })
 
-  // The diff pane.
+  // The sidebar: every message of the session with its files, or one message's diff.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Code } = $.ui.resolve(e)
+    const { Box, Text, Code, Button } = $.ui.resolve(e)
+    const list = await read($, turns)
     const d = await read($, diff)
-    if (!d) return <Text dimColor>Press "View diff" under a message, or run /changes.</Text>
+
+    if ((await read($, paneMode)) === 'turn' && d) {
+      const turn = list.find(t => t.turnId === d.turnId)
+      return (
+        <Box flexDirection="column">
+          <Button key="back" plain onPress={() => backToSession($)}>
+            <Text dimColor>← All messages</Text>
+          </Button>
+          <Text bold>{promptLabel(d.prompt, 200)}</Text>
+          {turn?.status === 'failed' && <Text color="error">File changes not tracked: {turn.error ?? 'unknown error'}</Text>}
+          {d.error && <Text color="error">Could not read the diff: {d.error}</Text>}
+          {d.files.length === 0 && !d.error && turn?.status !== 'failed' && (
+            <Text dimColor>This message changed no files.</Text>
+          )}
+          <Box flexDirection="column">
+            {d.files.map(f => (
+              <Box flexDirection="column" marginTop={1}>
+                <Button key={`pane-open:${f.path}`} plain onPress={() => openChanged($, d.turnId, f.path)}>
+                  <Text color={COLOR[f.status]}>{LABEL[f.status]}</Text> {f.path}
+                </Button>
+                {f.patch !== null && <Code source={f.patch} format="diff" path={f.path} />}
+                {f.note !== null && <Text dimColor>{f.note}</Text>}
+              </Box>
+            ))}
+            {d.hidden > 0 && <Text dimColor>…and {plural(d.hidden, 'more file')} not shown here.</Text>}
+          </Box>
+        </Box>
+      )
+    }
+
+    const mine = sessionTurns(list, await read($, currentSession))
+    if (mine.length === 0) return <Text dimColor>No messages tracked in this session yet.</Text>
     return (
       <Box flexDirection="column">
-        <Text bold>{d.prompt === '' ? '(a turn with no typed prompt)' : clip(d.prompt, 200)}</Text>
-        {d.error && <Text color="error">Could not read the diff: {d.error}</Text>}
-        <Box flexDirection="column">
-          {d.files.map(f => (
-            <Box flexDirection="column" marginTop={1}>
-              <Text>
-                <Text color={COLOR[f.status]}>{LABEL[f.status]}</Text> {f.path}
+        <Text bold>This session</Text>
+        <Text dimColor>
+          {plural(mine.length, 'message')}, {plural(changedPathCount(mine), 'file')} changed. Click a message to see
+          its diff, or a file to open it in the editor's diff view.
+        </Text>
+        {[...mine].reverse().map((t, i) => (
+          <Box flexDirection="column" marginTop={1}>
+            <Button key={`pane-msg:${t.turnId}`} plain onPress={() => viewDiff($, t.turnId)}>
+              <Text bold>
+                #{mine.length - i} {promptLabel(t.prompt, 80)}
               </Text>
-              {f.patch !== null && <Code source={f.patch} format="diff" path={f.path} />}
-              {f.note !== null && <Text dimColor>{f.note}</Text>}
+            </Button>
+            <Box flexDirection="column" paddingLeft={2}>
+              <Text color={summaryColor(t)} dimColor={summaryColor(t) === undefined}>
+                {t.status === 'failed' ? `changes not tracked: ${t.error ?? 'unknown error'}` : turnSummary(t)}
+              </Text>
+              {t.files.slice(0, 8).map(f => (
+                <Button key={`pane-file:${t.turnId}:${f.path}`} plain onPress={() => openChanged($, t.turnId, f.path)}>
+                  <Text color={COLOR[f.status]}>{SIGN[f.status]}</Text> {f.path}
+                  <Text dimColor>{lineCounts(f)}</Text>
+                </Button>
+              ))}
+              {t.fileCount > 8 && <Text dimColor>…and {t.fileCount - 8} more</Text>}
             </Box>
-          ))}
-          {d.hidden > 0 && <Text dimColor>…and {plural(d.hidden, 'more file')} not shown here.</Text>}
-        </Box>
+          </Box>
+        ))}
       </Box>
     )
   })

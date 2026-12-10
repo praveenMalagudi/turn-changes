@@ -41,7 +41,7 @@ async function sha256Hex(text: string): Promise<string> {
   return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('')
 }
 
-async function exists($: $T, path: string): Promise<boolean> {
+export async function exists($: $T, path: string): Promise<boolean> {
   try {
     await $.fs.stat(path)
     return true
@@ -229,6 +229,48 @@ export async function turnPatches(
     })
   }
   return { files, hidden }
+}
+
+/** A file's text in a snapshot; throws where the snapshot has no such file. */
+async function contentAt($: $T, s: Ready, tree: string, path: string): Promise<string> {
+  const ran = await git($, s, ['cat-file', 'blob', `${tree}:${path}`])
+  if (ran.exitCode !== 0) throw new Error(`${path} is not in the snapshot: ${errorText(ran.stderr)}`)
+  if (ran.isStdoutTruncated) throw new Error(`${path} is too large to show as a diff here`)
+  return ran.stdout
+}
+
+/** Whether the file on disk still holds what the snapshot holds. */
+async function diskMatches($: $T, s: Ready, tree: string, path: string): Promise<boolean> {
+  const [inTree, onDisk] = await Promise.all([
+    git($, s, ['rev-parse', '--verify', '-q', `${tree}:${path}`]),
+    git($, s, ['hash-object', '--', `${s.root}/${path}`]),
+  ])
+  return inTree.exitCode === 0 && onDisk.exitCode === 0 && inTree.stdout.trim() === onDisk.stdout.trim()
+}
+
+/**
+ * The two files an editor's diff view compares for one file of a turn: its
+ * text before the turn (empty for a created file) and after it (empty for a
+ * deleted one). The right side is the real file while it still holds what the
+ * turn left, so it can be edited there; else a copy of the turn's version.
+ * Copies keep the file's name, so the editor highlights them as it would it.
+ */
+export async function diffPair(
+  $: $T,
+  s: Ready,
+  turn: TurnChangesTurn,
+  file: TurnChangesFile,
+): Promise<{ left: string; right: string }> {
+  if (!turn.before || !turn.after) throw new Error('this turn has no snapshots to compare')
+  const dir = `${s.dataDir}/diffs/${turn.turnId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 40)}`
+  const left = `${dir}/before/${file.path}`
+  await $.fs.write(left, file.status === 'A' ? '' : await contentAt($, s, turn.before, file.path))
+  if (file.status !== 'D' && (await diskMatches($, s, turn.after, file.path))) {
+    return { left, right: `${s.root}/${file.path}` }
+  }
+  const right = `${dir}/after/${file.path}`
+  await $.fs.write(right, file.status === 'D' ? '' : await contentAt($, s, turn.after, file.path))
+  return { left, right }
 }
 
 function pick(file: TurnChangesFile) {

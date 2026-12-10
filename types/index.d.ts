@@ -28,6 +28,8 @@ export type TurnChangesTurn = {
   error: string | null
   /** A warning that did not stop tracking (some files could not be read). */
   note: string | null
+  /** The Claude Code session the message was sent in; absent on older records. */
+  sessionId?: string | null
 }
 
 export type TurnChangesDiffFile = {
@@ -60,6 +62,10 @@ declare module 'claude-code' {
       diff: TurnChangesDiff | null
       setup: TurnChangesSetup | null
       isBandHidden: boolean
+      /** This session's id ($.session.id()), so the band and the pane list its messages alone. */
+      sessionId: string | null
+      /** What the sidebar shows: every message of the session, or one message's diff. */
+      paneMode: 'session' | 'turn'
     }
   }
 }
